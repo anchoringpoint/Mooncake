@@ -1,4 +1,5 @@
 #include <mooncake_ep_buffer.h>
+#include <mooncake_ep_topk_bounds.h>
 #include <glog/logging.h>
 #include <algorithm>
 #include <cstdlib>
@@ -739,36 +740,10 @@ MooncakeEpBuffer::dispatch(
     EP_HOST_ASSERT(USE_QP_COUNT % qp_num_ranks == 0);
     EP_HOST_ASSERT(hidden % static_cast<int>(sizeof(int4)) == 0 &&
                    hidden % 128 == 0);
-    EP_HOST_ASSERT(num_tokens <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(
+        validTopkShape(num_tokens, num_topk, num_max_dispatch_tokens_per_rank));
 
-    auto num_scales = hidden / 128;
-    int num_local_experts = num_experts / num_ranks;
-
-    auto compute_stream_raw =
-        reinterpret_cast<cudaStream_t>(compute_stream_ptr);
-    const bool graph_capture = stream_is_capturing(compute_stream_raw);
-
-    // Buffer control
-    BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
-                      qp_num_ranks, capacity_experts);
-    const size_t required_bytes =
-        layout.total_bytes +
-        (elastic_enabled_
-             ? 2 * static_cast<size_t>(capacity_ranks) * sizeof(int32_t)
-             : 0);
-    EP_HOST_ASSERT(required_bytes <= static_cast<size_t>(num_ep_buffer_bytes));
-    int current_buffer_idx = buffer_idx;
-    auto buffer = layout.buffers[current_buffer_idx];
-    auto next_buffer = layout.buffers[buffer_idx ^= 1];
-
-    // Wait previous tasks to be finished
-    // NOTES: the hook mode will always use the default stream, whose native
-    // handle is allowed to be nullptr in CUDA/PyTorch.
-    auto launch_stream =
-        (return_recv_hook || graph_capture) ? compute_stream_raw : comm_stream;
     EP_HOST_ASSERT(not(async and return_recv_hook));
-    if (not return_recv_hook and not graph_capture)
-        stream_wait(launch_stream, compute_stream_raw);
 
     // Allocate packed tensors
     void* x = reinterpret_cast<void*>(x_ptr);
@@ -795,6 +770,35 @@ MooncakeEpBuffer::dispatch(
                        "TMA requires the number of tokens to be multiple of 4");
         EP_HOST_ASSERT(packed_recv_x_scales != nullptr);
     }
+
+    auto num_scales = hidden / 128;
+    int num_local_experts = num_experts / num_ranks;
+
+    auto compute_stream_raw =
+        reinterpret_cast<cudaStream_t>(compute_stream_ptr);
+    const bool graph_capture = stream_is_capturing(compute_stream_raw);
+
+    // Buffer control
+    BufferPair layout(gdr_buffer, num_max_dispatch_tokens_per_rank, hidden,
+                      qp_num_ranks, capacity_experts);
+    const size_t required_bytes =
+        layout.total_bytes +
+        (elastic_enabled_
+             ? 2 * static_cast<size_t>(capacity_ranks) * sizeof(int32_t)
+             : 0);
+    EP_HOST_ASSERT(required_bytes <= static_cast<size_t>(num_ep_buffer_bytes));
+    int current_buffer_idx = buffer_idx;
+    auto buffer = layout.buffers[current_buffer_idx];
+    auto next_buffer = layout.buffers[buffer_idx ^= 1];
+
+    // Wait previous tasks to be finished
+    // NOTES: the hook mode will always use the default stream, whose native
+    // handle is allowed to be nullptr in CUDA/PyTorch.
+    auto launch_stream =
+        (return_recv_hook || graph_capture) ? compute_stream_raw : comm_stream;
+    if (not return_recv_hook and not graph_capture)
+        stream_wait(launch_stream, compute_stream_raw);
+
     int64_t timeout_ticks =
         timeout_us == -1 ? -1
                          : (int64_t)clock_rate_khz * (int64_t)timeout_us / 1000;
@@ -888,7 +892,9 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
     EP_HOST_ASSERT(num_local_experts == num_experts / num_ranks);
     EP_HOST_ASSERT(hidden % static_cast<int>(sizeof(int4)) == 0 &&
                    hidden % 128 == 0);
-    EP_HOST_ASSERT(num_combined_tokens <= num_max_dispatch_tokens_per_rank);
+    EP_HOST_ASSERT(validTopkShape(num_combined_tokens, num_topk,
+                                  num_max_dispatch_tokens_per_rank));
+    EP_HOST_ASSERT(not(async and return_recv_hook));
     void* x = reinterpret_cast<void*>(x_ptr);
     auto* topk_idx = reinterpret_cast<int64_t*>(topk_idx_ptr);
     auto* topk_weights = reinterpret_cast<float*>(topk_weights_ptr);
@@ -928,7 +934,6 @@ MooncakeEpBuffer::combine(uint64_t x_ptr, uint64_t topk_idx_ptr,
     // handle is allowed to be nullptr in CUDA/PyTorch.
     auto launch_stream =
         (return_recv_hook || graph_capture) ? compute_stream_raw : comm_stream;
-    EP_HOST_ASSERT(not(async and return_recv_hook));
     if (not return_recv_hook and not graph_capture)
         stream_wait(launch_stream, compute_stream_raw);
 
